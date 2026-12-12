@@ -1,138 +1,236 @@
-import os
+"""Poll Telegram for /approve, /edit, /reject and post approved drafts to LinkedIn.
+
+Delivery guarantees (the parts that used to be wrong):
+
+* The LinkedIn POST is not idempotent, so it is only retried when the
+  request provably did not take effect (connection never established,
+  429, or a 502/503/504 gateway error). A read timeout or an unexpected
+  error means LinkedIn *may* have published it, so we stop, mark the
+  draft "uncertain" and ask the human to check before re-posting.
+* The pending draft is only deleted after LinkedIn confirms 201. If
+  posting fails, the draft is kept with status "failed" and the user can
+  reply /approve again to retry - an approval is never silently lost.
+* Every successfully posted text is recorded by hash in posted.json, and
+  a text whose hash is already there is never posted again, even if an
+  old /approve is somehow replayed.
+"""
+
+import hashlib
 import json
+import os
+import sys
+
 import requests
 
 from retry import with_retries
 
 STATE_FILE = "telegram_offset.json"
 PENDING_FILE = "pending_draft.json"
+POSTED_FILE = "posted.json"
 
-bot_token = os.environ["TELEGRAM_BOT_TOKEN"]
-chat_id = str(os.environ["TELEGRAM_CHAT_ID"])
-li_token = os.environ["LINKEDIN_ACCESS_TOKEN"]
-li_urn = os.environ["LINKEDIN_PERSON_URN"]  # e.g. "urn:li:person:XXXXXXX"
-
-# Load last processed update_id so we never double-post
-offset = 0
-if os.path.exists(STATE_FILE):
-    with open(STATE_FILE) as f:
-        offset = json.load(f).get("last_update_id", 0)
-
-# Load the draft we actually sent, rather than re-parsing it out of
-# Telegram's (sometimes truncated) reply-preview text.
-pending_draft = None
-if os.path.exists(PENDING_FILE):
-    with open(PENDING_FILE) as f:
-        pending_draft = json.load(f).get("draft")
+# Gateway / throttling responses where LinkedIn has not created the post.
+SAFE_RETRY_STATUSES = {429, 502, 503, 504}
 
 
-def _get_updates():
-    resp = requests.get(
-        f"https://api.telegram.org/bot{bot_token}/getUpdates",
-        params={"offset": offset + 1, "timeout": 0},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    return resp.json().get("result", [])
+class LinkedInPostError(Exception):
+    def __init__(self, message, *, status=None, retryable=False):
+        super().__init__(message)
+        self.status = status
+        self.retryable = retryable
 
 
-updates = with_retries(
-    _get_updates,
-    attempts=3,
-    base_delay=2.0,
-    on_retry=lambda attempt, exc, delay: print(f"getUpdates failed (attempt {attempt}): {exc}. Retrying in {delay:.0f}s..."),
-)
-
-if not updates:
-    print("No new Telegram messages.")
-    with open(STATE_FILE, "w") as f:
-        json.dump({"last_update_id": offset}, f)
-    exit(0)
-
-post_text = None
-new_offset = offset
-draft_consumed = False
-
-for u in updates:
-    new_offset = max(new_offset, u["update_id"])
-    msg = u.get("message", {})
-    if str(msg.get("chat", {}).get("id")) != chat_id:
-        continue
-    text = msg.get("text", "").strip()
-
-    if text.startswith("/approve"):
-        if pending_draft:
-            post_text = pending_draft
-            draft_consumed = True
-        else:
-            print("WARNING: /approve received but no pending_draft.json found; skipping.")
-    elif text.startswith("/edit"):
-        post_text = text[len("/edit"):].strip()
-        draft_consumed = True
-    elif text.startswith("/reject"):
-        print("Draft rejected by user. Nothing posted.")
-        draft_consumed = True
-
-# Save new offset regardless of outcome
-with open(STATE_FILE, "w") as f:
-    json.dump({"last_update_id": new_offset}, f)
-
-# Clear the pending draft once it's been acted on, so a stray future message
-# can't accidentally re-trigger an old post.
-if draft_consumed and os.path.exists(PENDING_FILE):
-    os.remove(PENDING_FILE)
-
-if not post_text:
-    print("No approval/edit command found in new messages.")
-    exit(0)
+def text_hash(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
 
 
-def _post_to_linkedin():
-    resp = requests.post(
-        "https://api.linkedin.com/v2/ugcPosts",
-        headers={
-            "Authorization": f"Bearer {li_token}",
-            "Content-Type": "application/json",
-            "X-Restli-Protocol-Version": "2.0.0",
-        },
-        json={
-            "author": li_urn,
-            "lifecycleState": "PUBLISHED",
-            "specificContent": {
-                "com.linkedin.ugc.ShareContent": {
-                    "shareCommentary": {"text": post_text},
-                    "shareMediaCategory": "NONE",
-                }
-            },
-            "visibility": {"com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC"},
-        },
-        timeout=30,
-    )
-    if resp.status_code not in (200, 201):
-        raise RuntimeError(f"LinkedIn post failed: {resp.status_code} {resp.text}")
-    return resp
+def is_safe_to_retry(exc: Exception) -> bool:
+    """True only if the failed POST definitely did not publish anything."""
+    if isinstance(exc, LinkedInPostError):
+        return exc.retryable
+    # ConnectTimeout: the TCP connection was never made, nothing was sent.
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    # A read timeout, reset mid-response, etc.: the request may have landed.
+    return False
 
 
-try:
-    with_retries(
-        _post_to_linkedin,
+def classify_failure(exc: Exception) -> str:
+    """'failed' = LinkedIn definitely rejected it; 'uncertain' = it may be live."""
+    if isinstance(exc, LinkedInPostError) and exc.status is not None:
+        # 4xx (except 429) is a clean rejection; 5xx is ambiguous.
+        return "failed" if 400 <= exc.status < 500 else "uncertain"
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return "failed"
+    return "uncertain"
+
+
+def decide_action(updates, chat_id, offset, pending):
+    """Pure decision step: which command (if any) to act on, and the new offset.
+
+    Returns (new_offset, action, text) where action is one of
+    None, "post", "reject", "no_draft".
+    """
+    new_offset = offset
+    action, text = None, None
+    for u in updates:
+        new_offset = max(new_offset, u["update_id"])
+        msg = u.get("message", {})
+        if str(msg.get("chat", {}).get("id")) != str(chat_id):
+            continue
+        body = msg.get("text", "").strip()
+        if body.startswith("/approve"):
+            if pending and pending.get("draft"):
+                action, text = "post", pending["draft"]
+            else:
+                action, text = "no_draft", None
+        elif body.startswith("/edit"):
+            edited = body[len("/edit"):].strip()
+            if edited:
+                action, text = "post", edited
+        elif body.startswith("/reject"):
+            action, text = "reject", None
+    return new_offset, action, text
+
+
+def _load(path, default):
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    return default
+
+
+def _save(path, data):
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+
+
+def main():
+    bot_token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = str(os.environ["TELEGRAM_CHAT_ID"])
+    li_token = os.environ["LINKEDIN_ACCESS_TOKEN"]
+    li_urn = os.environ["LINKEDIN_PERSON_URN"]  # e.g. "urn:li:person:XXXXXXX"
+
+    offset = _load(STATE_FILE, {}).get("last_update_id", 0)
+    pending = _load(PENDING_FILE, None)
+    posted = _load(POSTED_FILE, {"hashes": []})
+
+    def notify(text):
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                json={"chat_id": chat_id, "text": text},
+                timeout=30,
+            )
+        except requests.RequestException as e:
+            print(f"Telegram notify failed: {e}")
+
+    def _get_updates():
+        resp = requests.get(
+            f"https://api.telegram.org/bot{bot_token}/getUpdates",
+            params={"offset": offset + 1, "timeout": 0},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return resp.json().get("result", [])
+
+    updates = with_retries(
+        _get_updates,
         attempts=3,
-        base_delay=3.0,
-        on_retry=lambda attempt, exc, delay: print(f"LinkedIn post failed (attempt {attempt}): {exc}. Retrying in {delay:.0f}s..."),
+        base_delay=2.0,
+        on_retry=lambda a, exc, d: print(f"getUpdates failed (attempt {a}): {exc}. Retrying in {d:.0f}s..."),
     )
-    print("✅ Posted to LinkedIn successfully.")
-except Exception as e:
-    print(f"❌ LinkedIn post failed after retries: {e}")
-    requests.post(
-        f"https://api.telegram.org/bot{bot_token}/sendMessage",
-        json={"chat_id": chat_id, "text": f"❌ Failed to post to LinkedIn: {e}"},
-        timeout=30,
-    )
-    exit(1)
 
-# Notify back on Telegram
-requests.post(
-    f"https://api.telegram.org/bot{bot_token}/sendMessage",
-    json={"chat_id": chat_id, "text": "✅ Posted to LinkedIn!"},
-    timeout=30,
-)
+    new_offset, action, post_text = decide_action(updates, chat_id, offset, pending)
+
+    # The command has been read; record that so it is not processed twice.
+    # The draft itself is kept until the outcome is known (below).
+    _save(STATE_FILE, {"last_update_id": new_offset})
+
+    if action is None:
+        print("No approval/edit/reject command in new messages.")
+        return 0
+    if action == "no_draft":
+        print("WARNING: /approve received but there is no pending draft; skipping.")
+        notify("⚠️ /approve received but there's no pending draft to post.")
+        return 0
+    if action == "reject":
+        if os.path.exists(PENDING_FILE):
+            os.remove(PENDING_FILE)
+        print("Draft rejected by user. Nothing posted.")
+        return 0
+
+    # action == "post"
+    h = text_hash(post_text)
+    if h in posted["hashes"]:
+        print("This exact text was already posted; refusing to post a duplicate.")
+        notify("⚠️ That text is already on LinkedIn, so I didn't post it again.")
+        if os.path.exists(PENDING_FILE):
+            os.remove(PENDING_FILE)
+        return 0
+
+    # Keep what we are about to post (an /edit replaces the draft) so a
+    # failure leaves something to retry.
+    _save(PENDING_FILE, {"draft": post_text, "status": "posting"})
+
+    def _post_to_linkedin():
+        resp = requests.post(
+            "https://api.linkedin.com/v2/ugcPosts",
+            headers={
+                "Authorization": f"Bearer {li_token}",
+                "Content-Type": "application/json",
+                "X-Restli-Protocol-Version": "2.0.0",
+            },
+            json={
+                "author": li_urn,
+                "lifecycleState": "PUBLISHED",
+                "specificContent": {
+                    "com.linkedin.ugc.ShareContent": {
+                        "shareCommentary": {"text": post_text},
+                        "shareMediaCategory": "NONE",
+                    }
+                },
+                "visibility": {"com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC"},
+            },
+            timeout=(10, 30),  # (connect, read)
+        )
+        if resp.status_code not in (200, 201):
+            raise LinkedInPostError(
+                f"LinkedIn post failed: {resp.status_code} {resp.text[:300]}",
+                status=resp.status_code,
+                retryable=resp.status_code in SAFE_RETRY_STATUSES,
+            )
+        return resp
+
+    try:
+        with_retries(
+            _post_to_linkedin,
+            attempts=3,
+            base_delay=3.0,
+            should_retry=is_safe_to_retry,
+            on_retry=lambda a, exc, d: print(f"LinkedIn post failed safely (attempt {a}): {exc}. Retrying in {d:.0f}s..."),
+        )
+    except Exception as e:  # noqa: BLE001
+        status = classify_failure(e)
+        _save(PENDING_FILE, {"draft": post_text, "status": status, "error": str(e)[:300]})
+        if status == "failed":
+            notify(f"❌ LinkedIn rejected the post: {e}\nThe draft is kept. Reply /approve to try again, or /reject.")
+        else:
+            notify(
+                f"⚠️ Not sure whether the post went live ({e}).\n"
+                "Please check your LinkedIn profile before doing anything. "
+                "If it isn't there, reply /approve to post it; otherwise /reject."
+            )
+        print(f"LinkedIn post {status}: {e}")
+        return 1
+
+    posted["hashes"].append(h)
+    _save(POSTED_FILE, posted)
+    if os.path.exists(PENDING_FILE):
+        os.remove(PENDING_FILE)
+    print("✅ Posted to LinkedIn successfully.")
+    notify("✅ Posted to LinkedIn!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -60,6 +60,21 @@ draft text that was sent, instead of re-parsing it out of Telegram's
 reply-preview text (which Telegram truncates for long messages) — an earlier
 version did the latter and it was fragile.
 
+## Delivery guarantees (and the bugs that taught me them)
+
+The first version could double-post or lose an approval. What was wrong and what changed:
+
+| Problem | Fix |
+|---|---|
+| The LinkedIn POST was retried on *any* error. If LinkedIn published the post but the response timed out, the retry published it again. | `with_retries(..., should_retry=is_safe_to_retry)`: the POST is retried only when it provably did nothing (connect timeout, 429, 502/503/504). A read timeout or 500 stops immediately. |
+| The draft was deleted *before* posting, so if all retries failed the approval was gone. | The draft is deleted only after LinkedIn returns 201. On failure it's kept as `failed` (reply `/approve` to retry) or `uncertain` (Telegram asks you to check LinkedIn first). |
+| `git push \|\| true` hid failed state saves, and two overlapping cron runs could act on the same update. | Both workflows share a `concurrency` group, the state commit runs `if: always()`, and pushes `pull --rebase` + retry, failing loudly instead of silently. |
+| Nothing stopped a replayed `/approve` from posting the same text twice. | `posted.json` records a SHA-256 of every published text, and a matching text is never posted again. |
+
+These are covered by `tests/test_check_and_post.py`, which fakes Telegram and LinkedIn to test success, read timeout, 4xx rejection then retry, and duplicate suppression.
+
+**Remaining limit:** state lives in git, so if GitHub rejects the state push three times after a successful post, the next run could see the old offset. `posted.json` would also be lost in that case. The production fix is a real store (e.g. Postgres/Redis) with a check-then-act lock.
+
 ## One-time setup
 
 ### 1. Groq API key
@@ -114,7 +129,7 @@ permissions"** (needed so the workflows can commit their state files —
 
 ## Testing
 
-The pure logic (draft validation, retry-with-backoff) is unit tested and has
+The pure logic (draft validation, retry-with-backoff, approval decisions, retry safety) is unit tested, and the posting flow is tested end to end against faked APIs and has
 no external dependencies at test time — no live API calls needed to run
 these.
 
