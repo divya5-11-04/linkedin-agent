@@ -20,6 +20,20 @@ All network calls (GitHub, Groq, Telegram, LinkedIn) retry up to 3 times with
 linear backoff before failing (`scripts/retry.py`) — a single transient 500
 doesn't kill a run.
 
+```mermaid
+flowchart LR
+    U[Me: run workflow with repo name] --> G[generate-post.yml]
+    G --> F[fetch_repo.py<br/>README + commits]
+    F --> L[Groq LLM draft]
+    L --> V{"validators.py<br/>length, phrases, hashtags,<br/>numbers in source"}
+    V -- fails --> R[one revision pass] --> V
+    V --> T[Telegram DM + pending_draft.json]
+    T --> C[check-approval.yml<br/>every 10 min]
+    C -- /approve --> P{"already posted?<br/>SHA-256 in posted.json"}
+    P -- no --> LI["LinkedIn POST<br/>retry only if provably not sent"]
+    C -- /edit or /reject --> T
+```
+
 ## Design decisions
 
 **Telegram as the approval UI, not a web dashboard.** A dashboard means a
