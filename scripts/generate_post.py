@@ -22,6 +22,7 @@ Hard rules:
 - Keep it 100-180 words. Short paragraphs (1-3 sentences), easy to skim on mobile.
 - End with a plain, low-key call to action (e.g. "Repo link in comments" or "Curious what you'd have done differently").
 - Do not use em dashes.
+- Only state facts, numbers and motivations that appear in the README, commits or author context. Do not invent a backstory (\"my classmates kept asking...\") or results.
 - Write in first person, past or present tense as natural.
 
 Output ONLY the post text. No preamble, no explanation, no quotes around it.
@@ -78,7 +79,7 @@ messages = [
 ]
 
 draft = call_groq(messages)
-is_valid, issues = validate_draft(draft)
+is_valid, issues = validate_draft(draft, source_text=user_prompt)
 
 # One regeneration attempt if the model didn't follow its own instructions --
 # tell it exactly what it got wrong instead of silently accepting a bad draft.
@@ -90,7 +91,7 @@ if not is_valid:
         "content": f"That draft violates the rules above: {'; '.join(issues)}. Rewrite it, fixing those issues, following all the original rules.",
     })
     draft = call_groq(messages)
-    is_valid, issues = validate_draft(draft)
+    is_valid, issues = validate_draft(draft, source_text=user_prompt)
     if not is_valid:
         # Don't silently ship a bad draft -- flag it loudly so the human reviewer
         # sees it before approving in Telegram.

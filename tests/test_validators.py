@@ -74,3 +74,25 @@ def test_validate_draft_reports_multiple_issues():
     assert not is_valid
     # should catch: too short, spam phrase, too many hashtags
     assert len(issues) == 3
+
+
+def test_numbers_must_come_from_source():
+    from validators import find_unsupported_numbers
+    source = "Handles 1,200 requests; 31 tests; p90 latency 0.8s"
+    post = "It handles 1200 requests with 31 tests and cut latency by 40%. 3 steps."
+    assert find_unsupported_numbers(post, source) == ["40"]
+
+
+def test_validate_draft_reports_unsupported_numbers_and_em_dash():
+    from validators import validate_draft
+    post = " ".join(["word"] * 120) + " improved accuracy to 97% — nice"
+    ok, issues = validate_draft(post, source_text="no numbers here")
+    assert not ok
+    assert any("97" in i for i in issues)
+    assert any("em dash" in i for i in issues)
+
+
+def test_validate_draft_without_source_skips_number_check():
+    from validators import validate_draft
+    ok, _ = validate_draft(" ".join(["word"] * 120) + " 97%")
+    assert ok
