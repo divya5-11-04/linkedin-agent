@@ -4,6 +4,10 @@ Manually trigger a workflow with a repo name → get a human-sounding LinkedIn
 draft in Telegram → reply `/approve`, `/edit <text>`, or `/reject` → approved
 posts go live on LinkedIn automatically. No servers, no paid APIs.
 
+![How it works: draft, rule validation, Telegram approval, duplicate check, post](docs/media/how-it-works.gif)
+
+*Animated overview of the system's flow (an illustration, not a screen recording).*
+
 ## How it works
 
 1. **`generate-post.yml`** — you trigger this manually (Actions tab → Run
