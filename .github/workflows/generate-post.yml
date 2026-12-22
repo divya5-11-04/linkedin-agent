@@ -22,6 +22,10 @@ jobs:
     steps:
       - name: Checkout agent repo
         uses: actions/checkout@v4
+        with:
+          # The latest commit on the branch. The default is the commit that
+          # triggered the run, which is out of date if the run had to queue.
+          ref: ${{ github.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -51,17 +55,4 @@ jobs:
         run: python scripts/send_to_telegram.py
 
       - name: Commit pending draft (state tracking)
-        run: |
-          git config user.name "linkedin-agent-bot"
-          git config user.email "actions@github.com"
-          if [ -f pending_draft.json ]; then
-            git add pending_draft.json
-            git diff --staged --quiet && exit 0
-            git commit -m "chore: save pending draft [skip ci]"
-            for i in 1 2 3; do
-              git pull --rebase && git push && exit 0
-              echo "push failed (attempt $i), retrying..."; sleep $((i * 5))
-            done
-            echo "::error::Could not save pending draft; /approve won't find it."
-            exit 1
-          fi
+        run: python scripts/save_state.py "chore: save pending draft [skip ci]"

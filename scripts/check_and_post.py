@@ -7,22 +7,29 @@ Delivery guarantees (the parts that used to be wrong):
   429, or a 502/503/504 gateway error). A read timeout or an unexpected
   error means LinkedIn *may* have published it, so we stop, mark the
   draft "uncertain" and ask the human to check before re-posting.
+* Before posting, the draft is marked "posting" and that is pushed. If the
+  push fails, nothing is posted. If a later run finds "posting", an earlier
+  run died part-way and may have published it, so we ask the human instead
+  of posting again.
 * The pending draft is only deleted after LinkedIn confirms 201. If
   posting fails, the draft is kept with status "failed" and the user can
-  reply /approve again to retry - an approval is never silently lost.
+  reply /approve again to retry.
+* The Telegram offset is saved after the command has been dealt with (or
+  marked "posting"), so a crash before that replays the command.
 * Every successfully posted text is recorded by hash in posted.json, and
-  a text whose hash is already there is never posted again, even if an
-  old /approve is somehow replayed.
+  a text whose hash is already there is never posted again.
 """
 
 import hashlib
 import json
 import os
 import sys
+import uuid
 
 import requests
 
 from retry import with_retries
+from save_state import StateSaveError, save_state
 
 STATE_FILE = "telegram_offset.json"
 PENDING_FILE = "pending_draft.json"
@@ -100,8 +107,40 @@ def _load(path, default):
 
 
 def _save(path, data):
-    with open(path, "w") as f:
+    # Write a copy, then swap it in. Writing in place empties the file first, and
+    # a crash at that moment would leave invalid JSON that breaks every later run.
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
         json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def _remove(path):
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def _recover(pending, posted, notify, save_offset):
+    """An earlier run stopped after deciding to post. Never post from here."""
+    if text_hash(pending["draft"]) in posted["hashes"]:
+        notify("✅ Posted to LinkedIn!")
+        _remove(PENDING_FILE)
+        save_offset()
+        return 0
+    told = notify(
+        "⚠️ A run stopped while posting, so I'm not sure whether this went live:\n\n"
+        f"{pending['draft'][:500]}\n\n"
+        "Please check your LinkedIn profile. If it isn't there, reply /approve to post it; "
+        "otherwise /reject. I ignored any reply sent before this message."
+    )
+    if not told:
+        print("Could not ask on Telegram; will try again next run.")
+        return 1  # still "posting", so the next run comes back here
+    # Offset first: "uncertain" allows posting again, so the old /approve must be gone.
+    save_offset()
+    _save(PENDING_FILE, {**pending, "status": "uncertain"})
+    print("An earlier run was interrupted while posting; asked the user to check.")
+    return 0
 
 
 def main():
@@ -115,14 +154,18 @@ def main():
     posted = _load(POSTED_FILE, {"hashes": []})
 
     def notify(text):
+        """Send a Telegram message. True if Telegram accepted it."""
         try:
-            requests.post(
+            resp = requests.post(
                 f"https://api.telegram.org/bot{bot_token}/sendMessage",
                 json={"chat_id": chat_id, "text": text},
                 timeout=30,
             )
+            resp.raise_for_status()
+            return True
         except requests.RequestException as e:
-            print(f"Telegram notify failed: {e}")
+            print(f"Telegram notify failed: {type(e).__name__}")  # str(e) can contain the bot token
+            return False
 
     def _get_updates():
         resp = requests.get(
@@ -142,20 +185,24 @@ def main():
 
     new_offset, action, post_text = decide_action(updates, chat_id, offset, pending)
 
-    # The command has been read; record that so it is not processed twice.
-    # The draft itself is kept until the outcome is known (below).
-    _save(STATE_FILE, {"last_update_id": new_offset})
+    def save_offset():
+        _save(STATE_FILE, {"last_update_id": new_offset})
+
+    if pending and pending.get("status") == "posting":
+        return _recover(pending, posted, notify, save_offset)
 
     if action is None:
+        save_offset()
         print("No approval/edit/reject command in new messages.")
         return 0
     if action == "no_draft":
         print("WARNING: /approve received but there is no pending draft; skipping.")
         notify("⚠️ /approve received but there's no pending draft to post.")
+        save_offset()
         return 0
     if action == "reject":
-        if os.path.exists(PENDING_FILE):
-            os.remove(PENDING_FILE)
+        _remove(PENDING_FILE)
+        save_offset()
         print("Draft rejected by user. Nothing posted.")
         return 0
 
@@ -164,13 +211,24 @@ def main():
     if h in posted["hashes"]:
         print("This exact text was already posted; refusing to post a duplicate.")
         notify("⚠️ That text is already on LinkedIn, so I didn't post it again.")
-        if os.path.exists(PENDING_FILE):
-            os.remove(PENDING_FILE)
+        _remove(PENDING_FILE)
+        save_offset()
         return 0
 
-    # Keep what we are about to post (an /edit replaces the draft) so a
-    # failure leaves something to retry.
-    _save(PENDING_FILE, {"draft": post_text, "status": "posting"})
+    # Say what we are about to do, and push it, before doing it. "posting" goes
+    # first: if we die between these two saves, the next run asks the human.
+    # The id makes this commit unique. Without it, a run with an out-of-date
+    # checkout makes the same commit as the run that already posted, and
+    # `git pull --rebase` drops it as a repeat instead of reporting a conflict.
+    _save(PENDING_FILE, {"draft": post_text, "status": "posting", "attempt": uuid.uuid4().hex})
+    save_offset()
+    try:
+        save_state("chore: about to post [skip ci]")
+    except StateSaveError as e:
+        _save(PENDING_FILE, {"draft": post_text, "status": "failed", "error": str(e)[:300]})
+        notify(f"❌ Not posted: I couldn't save my state first ({e}).\nReply /approve to try again, or /reject.")
+        print(f"Not posting: {e}")
+        return 1
 
     def _post_to_linkedin():
         resp = requests.post(
@@ -225,10 +283,9 @@ def main():
 
     posted["hashes"].append(h)
     _save(POSTED_FILE, posted)
-    if os.path.exists(PENDING_FILE):
-        os.remove(PENDING_FILE)
     print("✅ Posted to LinkedIn successfully.")
     notify("✅ Posted to LinkedIn!")
+    _remove(PENDING_FILE)
     return 0
 
 

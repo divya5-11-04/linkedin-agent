@@ -87,11 +87,16 @@ The first version could double-post or lose an approval. What was wrong and what
 | The LinkedIn POST was retried on *any* error. If LinkedIn published the post but the response timed out, the retry published it again. | `with_retries(..., should_retry=is_safe_to_retry)`: the POST is retried only when it provably did nothing (connect timeout, 429, 502/503/504). A read timeout or 500 stops immediately. |
 | The draft was deleted *before* posting, so if all retries failed the approval was gone. | The draft is deleted only after LinkedIn returns 201. On failure it's kept as `failed` (reply `/approve` to retry) or `uncertain` (Telegram asks you to check LinkedIn first). |
 | `git push \|\| true` hid failed state saves, and two overlapping cron runs could act on the same update. | Both workflows share a `concurrency` group, the state commit runs `if: always()`, and pushes `pull --rebase` + retry, failing loudly instead of silently. |
+| The offset wasn't saved until the first post succeeded: `git add` was given `posted.json`, which didn't exist yet, so it staged nothing and `\|\| true` hid that. After a read timeout, the next run replayed `/approve` and posted again. | `scripts/save_state.py` stages each file separately and fails loudly. |
+| State was pushed only at the end of the job, so losing the runner just after posting meant posting again. | The draft is marked `posting` and pushed *before* the LinkedIn call. No push, no post. A run that finds `posting` asks me to check LinkedIn instead of posting. |
+| A crash between saving the offset and posting dropped the approval silently. | The offset is saved with, or after, the outcome, so the approval is replayed or I'm asked. |
+| A crash while writing a state file left it empty, and every later run failed. | Files are written to a copy, then swapped in with `os.replace`. |
+| A run that had to queue checked out the commit that triggered it, with old state. | Both workflows check out the latest commit on the branch. |
 | Nothing stopped a replayed `/approve` from posting the same text twice. | `posted.json` records a SHA-256 of every published text, and a matching text is never posted again. |
 
-These are covered by `tests/test_check_and_post.py`, which fakes Telegram and LinkedIn to test success, read timeout, 4xx rejection then retry, and duplicate suppression.
+`tests/test_check_and_post.py` fakes Telegram and LinkedIn to test success, read timeout, 4xx rejection then retry, and duplicate suppression. `tests/test_crash_safety.py` stops a run at every step, against a real local git remote, and checks that the next runs never post twice and never forget an approval. The checkout fix is the exception: it only takes effect on GitHub Actions.
 
-**Remaining limit:** state lives in git, so if GitHub rejects the state push three times after a successful post, the next run could see the old offset. `posted.json` would also be lost in that case. The production fix is a real store (e.g. Postgres/Redis) with a check-then-act lock.
+**Remaining limit:** this is not exactly-once. LinkedIn's API gives this app no way to ask "did that post go live?", so after a badly timed crash or timeout the agent stops and asks me. If I answer wrongly, a post can still be duplicated or missed.
 
 ## One-time setup
 
