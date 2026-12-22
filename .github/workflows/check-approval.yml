@@ -16,6 +16,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The latest commit on the branch. The default is the commit that
+          # triggered the run, which is out of date if the run had to queue.
+          ref: ${{ github.ref }}
 
       - uses: actions/setup-python@v5
         with:
@@ -31,25 +35,8 @@ jobs:
           LINKEDIN_PERSON_URN: ${{ secrets.LINKEDIN_PERSON_URN }}
         run: python scripts/check_and_post.py
 
-      # always(): if posting failed, the "failed"/"uncertain" draft status
-      # and the advanced offset still have to be saved, or the next run
-      # would replay the same /approve.
+      # always(): a "failed"/"uncertain" status and the new offset have to be
+      # saved even when posting failed.
       - name: Commit updated state (offset + pending draft + posted log)
         if: always()
-        run: |
-          git config user.name "linkedin-agent-bot"
-          git config user.email "actions@github.com"
-          git add telegram_offset.json posted.json 2>/dev/null || true
-          # pending_draft.json is deleted once a draft is posted or rejected;
-          # `git add -A` picks up that removal too.
-          git add -A pending_draft.json 2>/dev/null || true
-          git diff --staged --quiet && exit 0
-          git commit -m "chore: update agent state [skip ci]"
-          # Fail loudly if state can't be saved (no `|| true`): a lost
-          # offset is what makes an old /approve get replayed.
-          for i in 1 2 3; do
-            git pull --rebase && git push && exit 0
-            echo "push failed (attempt $i), retrying..."; sleep $((i * 5))
-          done
-          echo "::error::Could not save agent state; next run may reprocess messages."
-          exit 1
+        run: python scripts/save_state.py

@@ -105,6 +105,7 @@ def env(tmp_path, monkeypatch):
                  "LINKEDIN_ACCESS_TOKEN": "l", "LINKEDIN_PERSON_URN": "urn:li:person:1"}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr(cap, "save_state", lambda message: None)  # real git: test_crash_safety.py
     return tmp_path
 
 

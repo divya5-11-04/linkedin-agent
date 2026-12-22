@@ -1,11 +1,19 @@
 import os
 import json
+import sys
 import requests
 
 from retry import with_retries
 
 bot_token = os.environ["TELEGRAM_BOT_TOKEN"]
 chat_id = os.environ["TELEGRAM_CHAT_ID"]
+
+# Don't overwrite a draft that a run was in the middle of posting. The approval
+# workflow has to sort that out first, and it runs every 10 minutes.
+if os.path.exists("pending_draft.json"):
+    with open("pending_draft.json") as f:
+        if json.load(f).get("status") == "posting":
+            sys.exit("The previous post was interrupted. Run the approval workflow, then try again.")
 
 with open("draft_post.txt") as f:
     draft = f.read()
